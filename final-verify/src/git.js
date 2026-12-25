@@ -68,6 +68,32 @@ export function diffNames(root, baseRef) {
   return res.ok ? res.stdout.split("\0").filter(Boolean) : [];
 }
 
+/** Added plus deleted lines in `paths` relative to baseRef; untracked files count in full, binary files as unlimited. */
+export function countChangedLines(root, baseRef, paths, untracked = []) {
+  const wanted = new Set(paths);
+  const args = ["diff", "--no-ext-diff", "--no-renames", "--numstat", "-z", ...(baseRef ? [baseRef] : []), "--"];
+  const res = runGit(root, args, { timeoutMs: 10_000 });
+  if (!res.ok) return Infinity; // unknown size: never skip a review because git failed
+  let total = 0;
+  for (const row of res.stdout.split("\0").filter(Boolean)) {
+    const [added, deleted, ...name] = row.split("\t");
+    if (!wanted.has(name.join("\t"))) continue;
+    total += added === "-" ? Infinity : Number(added) + Number(deleted);
+  }
+  for (const p of untracked) {
+    if (!wanted.has(p)) continue;
+    try {
+      const buf = readFileSync(join(root, p));
+      if (isBinaryBuffer(buf)) return Infinity;
+      const text = buf.toString("utf8");
+      total += text ? text.replace(/\n$/, "").split("\n").length : 0;
+    } catch {
+      return Infinity;
+    }
+  }
+  return total;
+}
+
 function hashFileContent(absPath) {
   try {
     const st = statSync(absPath);

@@ -875,3 +875,23 @@ test("contract refusal defers to a user who said not to run commands", () => {
   const text = formatContractRefusal({ problems: ["x"], codePaths: ["a.js"], suggestedChecks: ["npm test"], baseRef: "abc" });
   assert.match(text, /user's own instructions win/);
 });
+
+test("minChangedLines skips review of small edits only, and is off by default", async (t) => {
+  const run = async (options, body, file = "app.js") => {
+    const { dir } = makeGitRepo(t);
+    const host = createMockHost(t, { repoDir: dir, options });
+    await host.ready();
+    await host.firePrompt("Edit");
+    writeFileSync(join(dir, file), body);
+    await host.toolAfter("shell", { command: "npm test" }, { metadata: { exit: 0 } });
+    await host.fireIdle();
+    return host.reviewerPrompts.length;
+  };
+  const small = "export const add = (a, b) => b + a;\n"; // 1 added + 1 deleted
+  const big = "export const x = 1;\n".repeat(10);
+  assert.equal(await run({}, small), 1);
+  assert.equal(await run({ minChangedLines: 3 }, small), 0);
+  assert.equal(await run({ minChangedLines: 2 }, small), 1);
+  assert.equal(await run({ minChangedLines: 10 }, big, "new file.js"), 1);
+  assert.equal(await run({ minChangedLines: 11 }, big, "new file.js"), 0);
+});

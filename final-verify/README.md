@@ -44,6 +44,54 @@ Per user-prompt cycle on a **top-level session** (never subagent child sessions 
    - `/verify [optional focus text]` reviews current uncommitted changes immediately (skips mechanical nagging).
    - On `pass` or `needs-fix` (up to 1 repair by default), wakes the builder once via synthetic message to acknowledge/act. Also registered an agent `final-verify-reviewer` (`hidden: true`, `mode: "all"`).
 
+## Example: what the agent sees
+
+The plugin does not change the agent's system prompt or tools. In auto mode the agent hears nothing until it tries to finish, and then gets at most two extra messages per prompt (with default options). Messages below are shortened.
+
+**1. You type a prompt.**
+
+> Make `paginate()` in src/page.js 1-based.
+
+The agent edits the file and says "Done." It has run no tests.
+
+**2. The plugin sends it back.** No model is used to decide this.
+
+> [final-verify: pre-finish check] Your turn is about to end, but deterministic checks found unresolved verification gaps:
+> - Source files changed, but no test, typecheck, lint, or build command ran after your latest edit.
+>
+> Files changed: src/page.js
+>
+> Do this now, then finish: run `npm test`, read your actual patch, end with a short report...
+
+The agent runs the tests, they pass, and it reports back. Had it already run passing tests in step 1, it would not see this message.
+
+**3. A separate reviewer runs. The agent does not see this.** The reviewer starts a fresh session with a packet like this:
+
+> WHAT THE USER ASKED FOR: "Make paginate() 1-based"\
+> BUILDER'S REPORT (UNVERIFIED): "..."\
+> CHECK RUNS: [PASSED; after latest edit] npm test\
+> TRACKED DIFF: ...
+
+It reads the code, runs probes in a temporary copy, and replies with JSON:
+
+```json
+{"verdict": "needs-fix", "findings": [{"file": "src/list.js", "title": "firstPage() still passes page 0"}]}
+```
+
+**4. The agent gets the findings.**
+
+> [final-verify: independent review — needs-fix] A fresh-context, read-only reviewer inspected your changes and reported blocking issues.
+>
+> F1 (HIGH) src/list.js:2: firstPage() still passes page 0, so it now returns []. Fix: pass 1.
+
+It fixes `list.js`, or rejects the finding with evidence, reruns the checks and finishes. There is no second review.
+
+**Variations**
+
+- **The reviewer says `pass`:** step 4 does not happen, and the agent never knows it was reviewed.
+- **`/verify`:** step 2 is skipped, and the agent always hears the result, including a pass, so it can tell you.
+- **In the TUI:** you see the agent continue after it seemed finished, or a pause while the review runs.
+
 ## Reviewer isolation
 
 - **Permissions:** deny-all, then `read`/`grep`/`glob`/`shell`. Session rules are evaluated last, so global `allow *` rules cannot re-enable editing. An `execute.before` hook rejects any other tool as a second layer.
@@ -88,6 +136,7 @@ Put the folder (or a symlink to it) at `~/.config/opencode/plugins/final-verify/
 | `mode` | `"manual"` | `"auto"` (mechanical + review loop on matching models), `"manual"` (no auto idle loop; `/verify` works and baseline/evidence hooks still track), `"off"` (only `/verify`, without baseline or evidence tracking). Also `FINAL_VERIFY_MODE` env var. |
 | `models` | `["deepseek"]` | Patterns matched against lowercase `providerID/id` for auto mode (substring, `*` glob, `/regex/flags`, or `"*"`). Also `FINAL_VERIFY_MODELS` (comma-separated). |
 | `maxContractRefusals` | `1` | Max mechanical finish refusals per prompt cycle. |
+| `minChangedLines` | `0` (off) | Auto mode skips the review when fewer code lines changed (added + deleted). The check for passing tests still applies, and `/verify` ignores this. Lines are counted against the session's starting commit, so earlier uncommitted edits in the same files count too. |
 | `maxRepairs` | `1` | Max builder repair turns per prompt cycle. There is never a re-review after repair. |
 | `reviewModel` | `null` (builder's model) | `"provider/model"` override for the reviewer. Also `FINAL_VERIFY_REVIEW_MODEL`. |
 | `reviewTimeoutMs` | `300000` | Reviewer run timeout in ms. Also `FINAL_VERIFY_REVIEW_TIMEOUT_MS`. |
@@ -101,7 +150,7 @@ Put the folder (or a symlink to it) at `~/.config/opencode/plugins/final-verify/
 ## Verification status (measured on OpenCode `v2.6.7`)
 
 ```sh
-npm test                 # 32 unit tests
+npm test                 # 33 unit tests
 npm run test:live-mock   # 3 tests on the real opencode binary with a local mock model ($0)
 ```
 

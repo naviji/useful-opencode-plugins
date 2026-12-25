@@ -78,6 +78,7 @@ export function resolveConfig(options = {}, env = process.env) {
     mode: resolvedMode,
     models: Array.isArray(models) ? models.map(String) : ["deepseek"],
     maxContractRefusals: positiveInt(options.maxContractRefusals ?? 1, 1),
+    minChangedLines: positiveInt(options.minChangedLines, 0),
     maxRepairs: positiveInt(options.maxRepairs ?? 1, 1),
     reviewTimeoutMs: positiveInt(env.FINAL_VERIFY_REVIEW_TIMEOUT_MS ?? options.reviewTimeoutMs, 300_000),
     retryTimeoutMs: positiveInt(options.retryTimeoutMs, 90_000),

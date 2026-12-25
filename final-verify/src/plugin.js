@@ -4,6 +4,7 @@ import {
   resolveRepoRoot,
   getHeadSha,
   captureWorkingState,
+  countChangedLines,
   readUntrackedContents,
   suggestProjectChecks,
 } from "./git.js";
@@ -452,6 +453,11 @@ export async function setupFinalVerify(ctx) {
 
         // Fresh-context independent review: at most one per prompt cycle.
         if (s.reviewCount >= 1 || s.repairCount > 0) return;
+        if (
+          config.minChangedLines > 0
+          && current.baseRef
+          && countChangedLines(s.repoRoot, current.baseRef, codeChangedPaths, current.untracked) < config.minChangedLines
+        ) return;
         s.reviewCount += 1;
 
         const builderMsgs = await ctx.session.context({ sessionID }).catch(() => []);
