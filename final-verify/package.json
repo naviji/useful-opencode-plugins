@@ -1,7 +1,7 @@
 {
   "name": "opencode-final-verify",
   "version": "0.1.0",
-  "description": "Reduced end-of-build contract and one-shot fresh-context review loop for OpenCode V2 (work in progress)",
+  "description": "Reduced end-of-build contract and one-shot fresh-context review loop for OpenCode V2",
   "type": "module",
   "exports": {
     ".": "./index.js"

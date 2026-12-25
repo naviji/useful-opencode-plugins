@@ -63,7 +63,7 @@ export function parseModelRef(value) {
 }
 
 export function resolveConfig(options = {}, env = process.env) {
-  // Default to "manual" until reviewer read-only enforcement is fixed and real-model runs are verified.
+  // Auto mode spends extra model calls, so it is opt-in.
   const mode = String(env.FINAL_VERIFY_MODE ?? options.mode ?? "manual").toLowerCase();
   const resolvedMode = ["auto", "manual", "off"].includes(mode) ? mode : "manual";
 

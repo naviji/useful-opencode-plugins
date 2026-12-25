@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 
 import { modelMatchesPatterns, isCodePath, resolveConfig, parseModelRef } from "../src/config.js";
-import { captureWorkingState, suggestProjectChecks } from "../src/git.js";
+import { captureWorkingState, readUntrackedContents, suggestProjectChecks } from "../src/git.js";
+import { createSandbox, redirectShellInput } from "../src/sandbox.js";
 import {
   createEvidence,
   recordToolAfter,
@@ -14,11 +15,10 @@ import {
   computeMechanicalProblems,
   checkDiffHygiene,
 } from "../src/evidence.js";
-import { parseReviewVerdict, extractJsonObject, selectFindingsForRepair, formatRepairPrompt } from "../src/verdict.js";
+import { parseReviewVerdict, extractJsonObject, selectFindingsForRepair, formatRepairPrompt, formatContractRefusal } from "../src/verdict.js";
 import { setupFinalVerify, extractLastAssistantReply } from "../src/plugin.js";
 
-const PREFERRED_TMP = "/private/var/folders/7m/pl1l5v594rd1mf7z9y5rpj6h0000gn/T/opencode";
-const TMP_BASE = existsSync(PREFERRED_TMP) ? PREFERRED_TMP : tmpdir();
+const TMP_BASE = realpathSync(tmpdir());
 
 function makeTempDir(prefix = "fv-unit-") {
   const dir = mkdtempSync(join(TMP_BASE, prefix));
@@ -629,8 +629,8 @@ test("interruption during review cancels reviewer and never injects repair findi
   await host.toolAfter("shell", { command: "npm test" }, { metadata: { exit: 0 } });
 
   const idlePromise = host.hooks.session["experimental.idle"]({ sessionID: host.root.id, background: [] });
-  // Give reviewer time to start, then user interrupts builder.
-  await new Promise((r) => setTimeout(r, 30));
+  // Once the reviewer is running, the user interrupts the builder.
+  for (let i = 0; i < 500 && host.reviewerPrompts.length === 0; i += 1) await new Promise((r) => setTimeout(r, 10));
   host.emitEvent({ type: "session.execution.interrupted", data: { sessionID: host.root.id } });
   await new Promise((r) => setTimeout(r, 20));
   releaseReviewer();
@@ -749,4 +749,129 @@ test("suggestProjectChecks only suggests real package.json scripts", () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("global rules appended to the agent never reach reviewer session permissions", async (t) => {
+  const { dir } = makeGitRepo(t);
+  const host = createMockHost(t, { repoDir: dir });
+  await host.ready();
+  // OpenCode's config layer mutates the agent's array in place exactly like this.
+  host.agents.get("final-verify-reviewer").permissions.push({ action: "*", resource: "*", effect: "allow" });
+  await host.firePrompt("Edit");
+  writeFileSync(join(dir, "app.js"), "export const add = (a, b) => b + a;\n");
+  await host.toolAfter("shell", { command: "npm test" }, { metadata: { exit: 0 } });
+  await host.fireIdle();
+  const rev = [...host.sessions.values()].find((s) => s.metadata?.finalVerifyReviewer);
+  assert.equal(rev.permissions.some((r) => r.action === "*" && r.effect === "allow"), false);
+  assert.equal(rev.permissions.findLast((r) => ["*", "edit"].includes(r.action)).effect, "deny");
+});
+
+test("reviewer tool calls: edits rejected, shell redirected into a copy that is removed afterwards", async (t) => {
+  const { dir } = makeGitRepo(t);
+  let seen;
+  const host = createMockHost(t, {
+    repoDir: dir,
+    reviewerReplies: [async ({ sessionID }) => {
+      const before = host.hooks.tool["execute.before"];
+      const base = { agent: "final-verify-reviewer", sessionID };
+      await assert.rejects(async () => before({ ...base, tool: "write", input: {} }), /read-only/);
+      const event = { ...base, tool: "shell", input: { command: `touch ${dir}/x` } };
+      await before(event);
+      seen = { ...event.input, existed: existsSync(join(event.input.workdir, "app.js")) };
+      return '{"verdict":"pass","findings":[]}';
+    }],
+  });
+  await host.ready();
+  await host.firePrompt("Edit");
+  writeFileSync(join(dir, "app.js"), "export const add = (a, b) => b + a;\n");
+  await host.toolAfter("shell", { command: "npm test" }, { metadata: { exit: 0 } });
+  await host.fireIdle();
+  assert.ok(seen?.existed);
+  assert.notEqual(seen.workdir, dir);
+  assert.equal(seen.command, `touch ${seen.workdir}/x`);
+  assert.equal(existsSync(seen.workdir), false, "copy removed after review");
+
+  const own = { agent: "build", sessionID: host.root.id, tool: "shell", input: { command: `ls ${dir}` } };
+  await host.hooks.tool["execute.before"](own);
+  assert.equal(own.input.command, `ls ${dir}`, "builder calls are untouched");
+  await assert.rejects(async () => host.hooks.tool["execute.before"]({ agent: "final-verify-reviewer", sessionID: "ses_other", tool: "shell", input: { command: "ls" } }), /unavailable/);
+});
+
+test("mode off still registers the reviewer agent that /verify uses", async (t) => {
+  const { dir } = makeGitRepo(t);
+  const host = createMockHost(t, { repoDir: dir, options: { mode: "off" } });
+  await host.ready();
+  assert.ok(host.agents.get("final-verify-reviewer"));
+  assert.ok(host.commands.get("verify"));
+});
+
+test("sandbox mirrors tracked, modified, deleted, and untracked files but not ignored secrets", async (t) => {
+  const { dir, git } = makeGitRepo(t, { ".gitignore": "node_modules\n.env\n", "gone.js": "1\n", "pkg/a.js": "1\n" });
+  writeFileSync(join(dir, "app.js"), "changed\n");
+  writeFileSync(join(dir, "new file.js"), "new\n");
+  writeFileSync(join(dir, ".env"), "SECRET=1\n");
+  writeFileSync(join(dir, "prod.env"), "SECRET=2\n");
+  mkdirSync(join(dir, "node_modules/dep"), { recursive: true });
+  writeFileSync(join(dir, "node_modules/dep/index.js"), "dep\n");
+  symlinkSync("app.js", join(dir, "link.js"));
+  rmSync(join(dir, "gone.js"));
+  const status = () => git("status", "--short", "-uall").toString();
+  const before = status();
+
+  const box = await createSandbox(dir);
+  const inBox = (...args) => execFileSync("git", ["-C", box.dir, ...args], { stdio: "pipe" }).toString();
+  assert.equal(readFileSync(join(box.dir, "app.js"), "utf8"), "changed\n");
+  assert.equal(readFileSync(join(box.dir, "new file.js"), "utf8"), "new\n");
+  assert.equal(readFileSync(join(box.dir, "node_modules/dep/index.js"), "utf8"), "dep\n");
+  for (const p of ["gone.js", ".env", "prod.env"]) assert.equal(existsSync(join(box.dir, p)), false, p);
+  assert.equal(inBox("diff", "HEAD"), git("diff", "HEAD").toString());
+  assert.equal(inBox("remote"), "");
+
+  // Destructive use of the copy leaves the original alone.
+  writeFileSync(join(box.dir, "app.js"), "reviewer\n");
+  inBox("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qam", "x");
+  await box.remove();
+  assert.equal(existsSync(box.dir), false);
+  assert.equal(status(), before);
+  assert.equal(readFileSync(join(dir, "app.js"), "utf8"), "changed\n");
+});
+
+test("sandbox works before the first commit", async (t) => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  execFileSync("git", ["-C", dir, "init", "--quiet"]);
+  writeFileSync(join(dir, "a.js"), "1\n");
+  const box = await createSandbox(dir);
+  assert.equal(readFileSync(join(box.dir, "a.js"), "utf8"), "1\n");
+  await box.remove();
+});
+
+test("shell redirection maps workdirs and absolute paths without touching lookalikes", () => {
+  const box = { root: "/private/tmp/repo", rootAliases: ["/tmp/repo"], dir: "/scratch/repo" };
+  const run = (input, cwd = "/private/tmp/repo/pkg") => redirectShellInput(input, box, cwd);
+  assert.equal(run({ command: "ls" }).workdir, "/scratch/repo/pkg");
+  assert.equal(run({ command: "ls", workdir: ".." }).workdir, "/scratch/repo");
+  assert.equal(run({ command: "ls", workdir: "/tmp/repo/src" }).workdir, "/scratch/repo/src");
+  assert.equal(run({ command: "ls", workdir: "/elsewhere" }).workdir, "/elsewhere");
+  assert.equal(
+    run({ command: 'cat "/tmp/repo/a" /private/tmp/repo/b /tmp/repo-other/c /x/tmp/repo/d' }).command,
+    'cat "/scratch/repo/a" /scratch/repo/b /tmp/repo-other/c /x/tmp/repo/d',
+  );
+});
+
+test("untracked packet honors the total budget and withholds dotenv contents", (t) => {
+  const { dir } = makeGitRepo(t);
+  writeFileSync(join(dir, ".env.local"), "SECRET=hunter2\n");
+  writeFileSync(join(dir, "a.js"), "A".repeat(50));
+  writeFileSync(join(dir, "b.js"), "B".repeat(50));
+  const text = readUntrackedContents(dir, [".env.local", "a.js", "b.js"], { maxFileChars: 1000, maxUntrackedTotalChars: 60 });
+  assert.match(text, /AAAA/);
+  assert.doesNotMatch(text, /BBBB|hunter2/);
+  assert.match(text, /b\.js \(packet size limit/);
+  assert.match(text, /\.env\.local \(possible secrets/);
+});
+
+test("contract refusal defers to a user who said not to run commands", () => {
+  const text = formatContractRefusal({ problems: ["x"], codePaths: ["a.js"], suggestedChecks: ["npm test"], baseRef: "abc" });
+  assert.match(text, /user's own instructions win/);
 });

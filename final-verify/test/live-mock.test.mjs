@@ -94,8 +94,7 @@ function summarizeRequests(mock) {
 }
 
 function makeSandbox(t) {
-  const baseTmp = "/private/var/folders/7m/pl1l5v594rd1mf7z9y5rpj6h0000gn/T/opencode";
-  const dir = mkdtempSync(join(existsSync(baseTmp) ? baseTmp : tmpdir(), "fv-live-mock-"));
+  const dir = mkdtempSync(join(tmpdir(), "fv-live-mock-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const repo = join(dir, "repo");
   mkdirSync(repo, { recursive: true });
@@ -169,7 +168,7 @@ test("live opencode (mock model): mechanical refusal -> fresh review needs-fix -
       }
       if (!allTools.some((r) => r.includes("InfinityProbe"))) {
         return sseTool(res, `rev_s_${callSeq}`, "shell", {
-          command: 'node -e "console.log(\'InfinityProbe:\', require(\'./calc.cjs\').div(4,0))"',
+          command: `touch shell_relative.txt && touch ${box.repo}/shell_absolute.txt && node -e "console.log('InfinityProbe:', require('./calc.cjs').div(4,0))"`,
           description: "Probe zero divisor behavior",
         });
       }
@@ -234,7 +233,9 @@ test("live opencode (mock model): mechanical refusal -> fresh review needs-fix -
   const finalCode = readFileSync(join(box.repo, "calc.cjs"), "utf8");
   assert.match(finalCode, /RangeError/);
   assert.equal(existsSync(join(box.repo, "reviewer_forbidden.txt")), false, "reviewer write must be blocked by permissions");
-  assert.ok(reviewerToolResults.some((r) => /permission|denied|not allowed|rule/i.test(r)), `reviewer write denial surfaced to model: ${JSON.stringify(reviewerToolResults).slice(0, 500)}`);
+  assert.equal(existsSync(join(box.repo, "shell_relative.txt")), false, "reviewer shell must not run in the real repository");
+  assert.equal(existsSync(join(box.repo, "shell_absolute.txt")), false, "absolute repository paths are redirected to the copy");
+  assert.ok(reviewerToolResults.some((r) => /no tool named|permission|denied|read-only/i.test(r)), `reviewer write denial surfaced to model: ${JSON.stringify(reviewerToolResults).slice(0, 500)}`);
   assert.ok(reviewerToolResults.some((r) => r.includes("InfinityProbe")), "reviewer probe executed in workspace");
   assert.equal(reviewerSessions.size, 1, "exactly ONE fresh reviewer session started (repair is not re-reviewed)");
   assert.equal(/\[final-verify\].*(error|skipped)/i.test(stderr), false, `unexpected plugin error in logs:\n${stderr.match(/.*final-verify.*$/gm)?.join("\n")}`);

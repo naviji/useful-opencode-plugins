@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import { resolveConfig, parseModelRef, modelMatchesPatterns, isCodePath } from "./config.js";
 import {
   resolveRepoRoot,
@@ -21,6 +22,7 @@ import {
   formatManualFailurePrompt,
   formatReviewOnlyPrompt,
 } from "./verdict.js";
+import { createSandbox, redirectShellInput } from "./sandbox.js";
 import { REVIEWER_SYSTEM_PROMPT, buildReviewTaskPrompt } from "./review-prompts.js";
 
 const AGENT_ID = "final-verify-reviewer";
@@ -47,6 +49,21 @@ const REVIEWER_PERMISSIONS = [
   { action: "read", resource: "**/.env", effect: "deny" },
   { action: "read", resource: "**/.env.*", effect: "deny" },
 ];
+
+const REVIEWER_TOOLS = new Set(["read", "grep", "glob", "shell"]);
+
+/**
+ * Always a fresh copy: OpenCode appends the user's global rules (often `allow *`) to an agent's
+ * permissions array in place, which would otherwise also rewrite the rules passed to session.create.
+ */
+function reviewerPermissions({ root, sandbox } = {}) {
+  const rules = REVIEWER_PERMISSIONS.map((rule) => ({ ...rule }));
+  // The session may live in a subdirectory of the repository, or outside its realpath.
+  if (root) rules.push({ action: "external_directory", resource: `${root}/*`, effect: "allow" });
+  if (sandbox) rules.push({ action: "external_directory", resource: `${sandbox.dir}/*`, effect: "allow" });
+  else if (root) rules.push({ action: "shell", resource: "*", effect: "deny" });
+  return rules;
+}
 
 function makeCancelToken() {
   let resolve;
@@ -90,6 +107,20 @@ function isReviewerSession(session, reviewerIds) {
   return session.agent === AGENT_ID || session.metadata?.finalVerifyReviewer === true;
 }
 
+/** Other spellings of the repository root, such as a session opened through a symlink (/tmp on macOS). */
+function rootAliases(root, directory) {
+  // macOS exposes /private/tmp and /private/var as /tmp and /var; git reports the long form.
+  const aliases = /^\/private\/(tmp|var)\//.test(root) ? [root.slice("/private".length)] : [];
+  try {
+    const real = realpathSync(directory);
+    const suffix = real.slice(root.length);
+    if (real.startsWith(root) && directory.endsWith(suffix)) aliases.push(directory.slice(0, directory.length - suffix.length));
+  } catch {
+    // directory vanished; the canonical root is enough
+  }
+  return aliases;
+}
+
 async function waitWithDeadline(promise, ms, token) {
   let timer;
   const timeout = new Promise((_, reject) => {
@@ -113,12 +144,12 @@ async function waitWithDeadline(promise, ms, token) {
  * Create a standalone (non-parented) read-only reviewer session so finishing it never sends a
  * <background-result> subagent report or wakes the builder session.
  */
-async function runReviewerSessionOnce(ctx, { directory, model, prompt, timeoutMs, token, activeReviewers, reviewerIds, onReviewerID }) {
+async function runReviewerSessionOnce(ctx, { location, permissions, model, prompt, timeoutMs, token, activeReviewers, reviewerIds, onReviewerID }) {
   const createInput = {
     title: "final-verify: independent review",
     agent: AGENT_ID,
-    location: { directory },
-    permissions: REVIEWER_PERMISSIONS,
+    location,
+    permissions,
     metadata: { finalVerifyReviewer: true },
   };
   if (model) createInput.model = model;
@@ -151,10 +182,10 @@ async function runReviewerSessionOnce(ctx, { directory, model, prompt, timeoutMs
   }
 }
 
-async function runReviewer(ctx, { directory, model, prompt, timeoutMs, retryTimeoutMs, token, activeReviewers, reviewerIds, onReviewerID }) {
+async function runReviewer(ctx, { location, permissions, model, prompt, timeoutMs, retryTimeoutMs, token, activeReviewers, reviewerIds, onReviewerID }) {
   let first;
   try {
-    first = await runReviewerSessionOnce(ctx, { directory, model, prompt, timeoutMs, token, activeReviewers, reviewerIds, onReviewerID });
+    first = await runReviewerSessionOnce(ctx, { location, permissions, model, prompt, timeoutMs, token, activeReviewers, reviewerIds, onReviewerID });
   } catch (error) {
     return { ok: false, error: String(error?.message ?? error) };
   }
@@ -162,7 +193,6 @@ async function runReviewer(ctx, { directory, model, prompt, timeoutMs, retryTime
 
   const parsed = parseReviewVerdict(first.text);
   if (parsed.ok) {
-    void ctx.session.update({ sessionID: first.reviewerID, archived: true, title: `final-verify review: ${parsed.verdict.verdict}` }).catch(() => {});
     return { ok: true, verdict: parsed.verdict, reviewerID: first.reviewerID };
   }
 
@@ -182,7 +212,6 @@ async function runReviewer(ctx, { directory, model, prompt, timeoutMs, retryTime
     if (!waited.ok) return { ok: false, error: `retry failed: ${waited.error}` };
     const msgs = await ctx.session.context({ sessionID: rid });
     const second = parseReviewVerdict(extractLastAssistantReply(msgs).text);
-    void ctx.session.update({ sessionID: rid, archived: true, title: `final-verify review: ${second.ok ? second.verdict.verdict : "invalid"}` }).catch(() => {});
     if (second.ok) return { ok: true, verdict: second.verdict, reviewerID: rid };
     return { ok: false, error: second.error || "invalid verdict JSON after retry" };
   } catch (error) {
@@ -195,22 +224,32 @@ export async function setupFinalVerify(ctx) {
   const states = new Map();
   const reviewerIds = new Set();
   const activeReviewers = new Set();
+  const sandboxes = new Map(); // reviewer sessionID -> isolated copy its shell runs in
   const runReviewerMap = new Map(); // builder sessionID -> Set of reviewer IDs running for that builder
   const abort = new AbortController();
   let disposed = false;
 
-  if (config.mode !== "off") {
-    await ctx.agent.transform((editor) => {
-      editor.update(AGENT_ID, (agent) => {
-        agent.description = "Read-only independent verification reviewer (final-verify)";
-        agent.mode = "all";
-        agent.hidden = true;
-        agent.system = REVIEWER_SYSTEM_PROMPT;
-        agent.steps = config.reviewerSteps;
-        agent.permissions = REVIEWER_PERMISSIONS;
-      });
+  // Registered in every mode: /verify needs it even when mode is "off".
+  await ctx.agent.transform((editor) => {
+    editor.update(AGENT_ID, (agent) => {
+      agent.description = "Read-only independent verification reviewer (final-verify)";
+      agent.mode = "all";
+      agent.hidden = true;
+      agent.system = REVIEWER_SYSTEM_PROMPT;
+      agent.steps = config.reviewerSteps;
+      agent.permissions = reviewerPermissions();
     });
-  }
+  });
+
+  // Second layer under the permission rules: reviewers get four tools, and shell only ever runs in the copy.
+  await ctx.tool.hook("execute.before", (event) => {
+    if (event?.agent !== AGENT_ID && !reviewerIds.has(event?.sessionID)) return;
+    if (!REVIEWER_TOOLS.has(event.tool)) throw new Error(`final-verify reviewers are read-only: ${event.tool} is not allowed`);
+    if (event.tool !== "shell") return;
+    const sandbox = sandboxes.get(event.sessionID);
+    if (!sandbox) throw new Error("final-verify: shell is unavailable because no isolated copy of the repository exists");
+    event.input = redirectShellInput(event.input ?? {}, sandbox, sandbox.cwd);
+  });
 
   function getState(sessionID) {
     let s = states.get(sessionID);
@@ -434,7 +473,6 @@ export async function setupFinalVerify(ctx) {
     const token = makeCancelToken();
     s.cancel = token;
 
-    const directory = current.root ?? session?.location?.directory ?? ctx.location?.directory;
     const suggestedChecks = suggestProjectChecks(current.root);
     const taskPrompt = buildReviewTaskPrompt({
       root: current.root,
@@ -459,10 +497,24 @@ export async function setupFinalVerify(ctx) {
     const myReviewers = new Set();
     runReviewerMap.set(builderID, myReviewers);
 
+    let sandbox = null;
+    const myReviewerIds = [];
+    let result = "cancelled";
     try {
+      // Same location as the builder: OpenCode scopes plugin hooks and agents to a location.
+      const location = session?.location ?? { directory: ctx.location?.directory ?? current.root };
+      try {
+        sandbox = await createSandbox(current.root);
+        sandbox.cwd = location.directory;
+        sandbox.rootAliases = rootAliases(current.root, location.directory);
+      } catch (error) {
+        console.error(`[final-verify] no isolated copy, reviewing without shell: ${String(error?.message ?? error)}`);
+      }
+      if (disposed || token.cancelled) return;
       const reviewModel = config.reviewModel ?? s.lastModel ?? parseModelRef(session?.model) ?? null;
       const review = await runReviewer(ctx, {
-        directory,
+        location,
+        permissions: reviewerPermissions({ root: current.root, sandbox }),
         model: reviewModel,
         prompt: taskPrompt,
         timeoutMs: config.reviewTimeoutMs,
@@ -473,8 +525,14 @@ export async function setupFinalVerify(ctx) {
           delete(rid) { myReviewers.delete(rid); activeReviewers.delete(rid); },
         },
         reviewerIds,
-        onReviewerID: (rid) => { s.activeReviewerID = rid; },
+        onReviewerID: (rid) => {
+          s.activeReviewerID = rid;
+          myReviewerIds.push(rid);
+          if (sandbox) sandboxes.set(rid, sandbox);
+        },
       });
+
+      if (!review.cancelled) result = review.ok ? review.verdict.verdict : "error";
 
       // Never act on a cancelled, superseded, interrupted, or disposed run.
       if (disposed || token.cancelled || review.cancelled || s.interrupted || s.activeRunId !== runId) return;
@@ -543,7 +601,12 @@ export async function setupFinalVerify(ctx) {
         }
       }
     } finally {
-      runReviewerMap.delete(builderID);
+      for (const rid of myReviewerIds) {
+        sandboxes.delete(rid);
+        await ctx.session.update({ sessionID: rid, archived: true, title: `final-verify review: ${result}` }).catch(() => {});
+      }
+      await sandbox?.remove();
+      if (runReviewerMap.get(builderID) === myReviewers) runReviewerMap.delete(builderID);
       s.activeReviewerID = null;
       if (s.activeRunId === runId) {
         s.busy = false;
@@ -627,6 +690,7 @@ export async function setupFinalVerify(ctx) {
     for (const rid of activeReviewers) {
       void ctx.session.interrupt({ sessionID: rid, resume: false }).catch(() => {});
     }
+    await Promise.all([...new Set(sandboxes.values())].map((sandbox) => sandbox.remove()));
   };
   // Non-enumerable test handle (OpenCode ignores properties on the cleanup function).
   Object.defineProperty(cleanup, "_test", {

@@ -114,6 +114,12 @@ ${JSON.stringify(fileHashes)}`);
   return { root, baseRef: effectiveBase, diffText, untracked, changedPaths: names, statusShort, fileHashes, digest };
 }
 
+/** Dotenv files, except committed-by-convention templates such as .env.example. */
+export function isSecretPath(filePath) {
+  const base = String(filePath).split("/").pop().toLowerCase();
+  return /^\.env(\.|$)|\.env$/.test(base) && !/\.(example|sample|template)$/.test(base);
+}
+
 export function isBinaryBuffer(buf) {
   return buf.includes(0);
 }
@@ -121,11 +127,15 @@ export function isBinaryBuffer(buf) {
 /**
  * Read untracked file bodies for the review packet (bounded, text-only, never follows links outside root).
  */
-export function readUntrackedContents(root, files, { maxFileChars, maxTotalChars }) {
+export function readUntrackedContents(root, files, { maxFileChars, maxUntrackedTotalChars }) {
   const blocks = [];
   let total = 0;
   const omitted = [];
   for (const relPath of files) {
+    if (isSecretPath(relPath)) {
+      omitted.push(`${relPath} (possible secrets, contents withheld)`);
+      continue;
+    }
     const abs = resolve(root, relPath);
     try {
       const lst = lstatSync(abs);
@@ -146,7 +156,7 @@ export function readUntrackedContents(root, files, { maxFileChars, maxTotalChars
         omitted.push(`${relPath} (binary)`);
         continue;
       }
-      if (total >= maxTotalChars) {
+      if (total >= maxUntrackedTotalChars) {
         omitted.push(`${relPath} (packet size limit; read with your read tool)`);
         continue;
       }
