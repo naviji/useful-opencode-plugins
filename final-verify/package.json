@@ -1,0 +1,16 @@
+{
+  "name": "opencode-final-verify",
+  "version": "0.1.0",
+  "description": "Reduced end-of-build contract and one-shot fresh-context review loop for OpenCode V2 (work in progress)",
+  "type": "module",
+  "exports": {
+    ".": "./index.js"
+  },
+  "scripts": {
+    "test": "node --test test/unit.test.mjs",
+    "test:live-mock": "FINAL_VERIFY_LIVE=1 node --test --test-concurrency=1 test/live-mock.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  }
+}
